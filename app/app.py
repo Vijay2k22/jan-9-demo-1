@@ -4,8 +4,8 @@ from pathlib import Path
 import shutil
 import sys
 
-VERSION = "Version-1"
-VIDEO = Path(__file__).with_name("architecture.mp4")
+VERSION = "Version-2"
+VIDEO = Path(__file__).with_name("architecture.mp4"
 
 def page():
     return f"""<!doctype html><html><meta charset="utf-8">
