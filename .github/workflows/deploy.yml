@@ -46,8 +46,8 @@ jobs:
           prefix, release = f"releases/{sha}", f"/opt/6f/releases/{sha}"
           try:
               assert c["APP_PORT"] == 8080, "App and service use port 8080"
-              for f in ("app.py", "architecture.mp4"):
-                  s3.upload_file(f"app/{f}", b, f"{prefix}/{f}")
+              for f in ("app/app.py", "app/architecture.mp4", "env.yml"):
+                  s3.upload_file(f, b, f"{prefix}/{f.rsplit(chr(47),1)[-1]}")
               uri = shlex.quote(f"s3://{b}/{prefix}/")
               cmds = ["set -eu", f"mkdir -p {release}",
                   f"aws s3 cp {uri} {release}/ --recursive",
