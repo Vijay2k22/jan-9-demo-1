@@ -10,7 +10,7 @@ VIDEO = Path(__file__).with_name("architecture.mp4")
 def page():
     return f"""<!doctype html><html><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>6F | AI-Powered CI/CD</title>
+    <title>6F | AI-Powered CI/CD Demo</title>
     <body style="background:#101018;color:white;font:18px system-ui;text-align:center;margin:6vh 4vw">
     <h1>6F School of IT</h1><h2>AI-Powered CI/CD with AWS Bedrock</h2>
     <p style="color:#55e697">Production Server — {VERSION}</p>
