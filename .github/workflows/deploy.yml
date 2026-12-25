@@ -1,10 +1,11 @@
-# Pipeline 1: validate PRs; deploy only trusted main commits through SSM.
+# Pipeline 1: validate PRs; deploy validated main commits via AWS SSM.
 name: Deploy and Validate
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -13,8 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+        with: {persist-credentials: false}
       - name: Validate Python
         run: |
           python -m py_compile app/app.py
@@ -22,53 +22,52 @@ jobs:
   deploy:
     name: Deploy Production
     needs: validate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    environment: production
     concurrency:
       group: 6f-production
       cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-      - run: python -m pip install boto3
+        with: {persist-credentials: false}
+      - run: python -m pip install boto3 pyyaml
       - name: Publish and deploy release
         env:
-          BUCKET: ${{ vars.S3_BUCKET }}
-          INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
-          LOG_GROUP: ${{ vars.CW_LOG_GROUP }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: |
           python - <<'PY'
-          import boto3, os, shlex
-          b, ec2, sha = (os.environ[k] for k in ("BUCKET","INSTANCE","GITHUB_SHA"))
+          import boto3, os, shlex, yaml
+          c = yaml.safe_load(open("env.yml"))
+          aws = boto3.Session(region_name=c["AWS_REGION"])
+          assert aws.client("sts").get_caller_identity()["Account"] == c["AWS_ACCOUNT_ID"]
+          b, ec2, sha = c["S3_BUCKET"], c["EC2_INSTANCE_ID"], os.environ["GITHUB_SHA"]
+          s3, ssm, sns = (aws.client(s) for s in ("s3","ssm","sns"))
           prefix, release = f"releases/{sha}", f"/opt/6f/releases/{sha}"
-          s3, ssm = boto3.client("s3"), boto3.client("ssm")
-          for f in ("app.py", "architecture.mp4"):
-              s3.upload_file(f"app/{f}", b, f"{prefix}/{f}")
-          uri = shlex.quote(f"s3://{b}/{prefix}/")
-          commands = ["set -eu", f"mkdir -p {release}",
-              f"aws s3 cp {uri} {release}/ --recursive",
-              f"python3 {release}/app.py --check",
-              'old=$(readlink /opt/6f/current || true)',
-              f"ln -sfn {release} /opt/6f/next && mv -Tf /opt/6f/next /opt/6f/current",
-              'if ! systemctl restart 6f-app || ! curl -fsS --retry 8 --retry-connrefused http://127.0.0.1:8080/health; then',
-              '  if [ -n "$old" ] && [ -d "$old" ]; then ln -sfn "$old" /opt/6f/next; mv -Tf /opt/6f/next /opt/6f/current; systemctl restart 6f-app; else systemctl stop 6f-app; fi',
-              '  exit 1', 'fi']
-          cmd=ssm.send_command(InstanceIds=[ec2],DocumentName="AWS-RunShellScript",
-              Parameters={"commands":commands},OutputS3BucketName=b,OutputS3KeyPrefix=f"logs/{sha}",
-              CloudWatchOutputConfig={"CloudWatchOutputEnabled":True,"CloudWatchLogGroupName":os.environ["LOG_GROUP"]})
-          cid=cmd["Command"]["CommandId"]
           try:
-              ssm.get_waiter("command_executed").wait(CommandId=cid,InstanceId=ec2,WaiterConfig={"Delay":5,"MaxAttempts":60})
-          finally:
-              result=ssm.get_command_invocation(CommandId=cid,InstanceId=ec2)
-              print(result["Status"],result["StandardOutputContent"],result["StandardErrorContent"])
+              assert c["APP_PORT"] == 8080, "App and service use port 8080"
+              for f in ("app.py", "architecture.mp4"):
+                  s3.upload_file(f"app/{f}", b, f"{prefix}/{f}")
+              uri = shlex.quote(f"s3://{b}/{prefix}/")
+              cmds = ["set -eu", f"mkdir -p {release}",
+                  f"aws s3 cp {uri} {release}/ --recursive",
+                  f"python3 {release}/app.py --check",
+                  'old=$(readlink /opt/6f/current || true)',
+                  f"ln -sfn {release} /opt/6f/next && mv -Tf /opt/6f/next /opt/6f/current",
+                  'if ! systemctl restart 6f-app || ! curl -fsS --retry 8 --retry-connrefused http://127.0.0.1:8080/health; then',
+                  '  if [ -n "$old" ] && [ -d "$old" ]; then ln -sfn "$old" /opt/6f/next; mv -Tf /opt/6f/next /opt/6f/current; systemctl restart 6f-app; else systemctl stop 6f-app; fi',
+                  '  exit 1', 'fi']
+              cid = ssm.send_command(InstanceIds=[ec2], DocumentName="AWS-RunShellScript",
+                  Parameters={"commands":cmds}, OutputS3BucketName=b, OutputS3KeyPrefix=f"{c['S3_LOG_PREFIX']}/{sha}",
+                  CloudWatchOutputConfig={"CloudWatchOutputEnabled":True,"CloudWatchLogGroupName":c["CW_LOG_GROUP"]})["Command"]["CommandId"]
+              try:
+                  ssm.get_waiter("command_executed").wait(CommandId=cid,InstanceId=ec2,WaiterConfig={"Delay":5,"MaxAttempts":60})
+              finally:
+                  r = ssm.get_command_invocation(CommandId=cid,InstanceId=ec2)
+                  print(r["Status"],r["StandardOutputContent"],r["StandardErrorContent"])
+          except Exception:
+              sns.publish(TopicArn=c["SNS_TOPIC_ARN"], Subject="6F Deployment Failed", Message=f"Review GitHub Actions. Commit: {sha}")
+              raise
+          else:
+              sns.publish(TopicArn=c["SNS_TOPIC_ARN"], Subject="6F Deployment Successful", Message=f"Production deployment completed. Commit: {sha}")
           PY
