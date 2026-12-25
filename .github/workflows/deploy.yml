@@ -1,0 +1,74 @@
+# Pipeline 1: validate PRs; deploy only trusted main commits through SSM.
+name: Deploy and Validate
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate Python
+        run: |
+          python -m py_compile app/app.py
+          python app/app.py --check
+  deploy:
+    name: Deploy Production
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: 6f-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: python -m pip install boto3
+      - name: Publish and deploy release
+        env:
+          BUCKET: ${{ vars.S3_BUCKET }}
+          INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
+          LOG_GROUP: ${{ vars.CW_LOG_GROUP }}
+        run: |
+          python - <<'PY'
+          import boto3, os, shlex
+          b, ec2, sha = (os.environ[k] for k in ("BUCKET","INSTANCE","GITHUB_SHA"))
+          prefix, release = f"releases/{sha}", f"/opt/6f/releases/{sha}"
+          s3, ssm = boto3.client("s3"), boto3.client("ssm")
+          for f in ("app.py", "architecture.mp4"):
+              s3.upload_file(f"app/{f}", b, f"{prefix}/{f}")
+          uri = shlex.quote(f"s3://{b}/{prefix}/")
+          commands = ["set -eu", f"mkdir -p {release}",
+              f"aws s3 cp {uri} {release}/ --recursive",
+              f"python3 {release}/app.py --check",
+              'old=$(readlink /opt/6f/current || true)',
+              f"ln -sfn {release} /opt/6f/next && mv -Tf /opt/6f/next /opt/6f/current",
+              'if ! systemctl restart 6f-app || ! curl -fsS --retry 8 --retry-connrefused http://127.0.0.1:8080/health; then',
+              '  if [ -n "$old" ] && [ -d "$old" ]; then ln -sfn "$old" /opt/6f/next; mv -Tf /opt/6f/next /opt/6f/current; systemctl restart 6f-app; else systemctl stop 6f-app; fi',
+              '  exit 1', 'fi']
+          cmd=ssm.send_command(InstanceIds=[ec2],DocumentName="AWS-RunShellScript",
+              Parameters={"commands":commands},OutputS3BucketName=b,OutputS3KeyPrefix=f"logs/{sha}",
+              CloudWatchOutputConfig={"CloudWatchOutputEnabled":True,"CloudWatchLogGroupName":os.environ["LOG_GROUP"]})
+          cid=cmd["Command"]["CommandId"]
+          try:
+              ssm.get_waiter("command_executed").wait(CommandId=cid,InstanceId=ec2,WaiterConfig={"Delay":5,"MaxAttempts":60})
+          finally:
+              result=ssm.get_command_invocation(CommandId=cid,InstanceId=ec2)
+              print(result["Status"],result["StandardOutputContent"],result["StandardErrorContent"])
+          PY
