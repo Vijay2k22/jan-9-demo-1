@@ -38,8 +38,7 @@ jobs:
           c=yaml.safe_load(open("env.yml"))
           if any(str(c[k]).startswith("REPLACE_") for k in ("AWS_ACCOUNT_ID","EC2_INSTANCE_ID","S3_BUCKET","SNS_TOPIC_ARN")):
               print("AWS resources not configured; update env.yml to deploy."); raise SystemExit(0)
-          assert re.fullmatch(r"i-[0-9a-f]+",c["EC2_INSTANCE_ID"])
-          aws=boto3.Session(region_name=c["AWS_REGION"])
+          assert re.fullmatch(r"i-[0-9a-f]+",c["EC2_INSTANCE_ID"]); aws=boto3.Session(region_name=c["AWS_REGION"])
           assert aws.client("sts").get_caller_identity()["Account"]==c["AWS_ACCOUNT_ID"]
           b,ec2,sha=c["S3_BUCKET"],c["EC2_INSTANCE_ID"],os.environ["GITHUB_SHA"]
           s3,ssm,sns=(aws.client(s) for s in ("s3","ssm","sns"))
@@ -48,8 +47,13 @@ jobs:
               for f in ("app/app.py","app/architecture.mp4","env.yml"):
                   s3.upload_file(f,b,f"{prefix}/{f.split('/')[-1]}")
               uri=shlex.quote(f"s3://{b}/{prefix}/")
-              cmds=["set -eu","cloud-init status --wait",
-                  "systemctl is-enabled 6f-app",f"mkdir -p {release}",
+              unit="[Unit]\nDescription=6F Python Application\nAfter=network.target\n[Service]\nUser=6fapp\nWorkingDirectory=/opt/6f/current\nExecStart=/usr/bin/python3 /opt/6f/current/app.py\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nNoNewPrivileges=true\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n"
+              cmds=["set -eu","cloud-init status --wait || echo 'Cloud-init reported an error; checking prerequisites'",
+                  'if ! command -v python3 || ! command -v curl || ! command -v unzip; then if command -v apt-get; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 curl unzip; else dnf install -y python3 unzip && (command -v curl || dnf install -y curl-minimal); fi; fi',
+                  'if ! command -v aws; then tmp=$(mktemp -d); curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$tmp/aws.zip"; unzip -q "$tmp/aws.zip" -d "$tmp"; "$tmp/aws/install"; rm -rf "$tmp"; fi',
+                  'id 6fapp >/dev/null 2>&1 || useradd --system --no-create-home 6fapp',
+                  f"printf %s {shlex.quote(unit)} > /etc/systemd/system/6f-app.service",
+                  f"systemctl daemon-reload && systemctl enable 6f-app && mkdir -p {release}",
                   f"aws s3 cp {uri} {release}/ --recursive",
                   f"python3 {release}/app.py --check",
                   'old=$(readlink /opt/6f/current || true)',
