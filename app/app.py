@@ -1,4 +1,4 @@
-"""6F demo: production web application with environment validation."""
+"""6F demo: production web application with environment validation - Test."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
